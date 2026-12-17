@@ -86,7 +86,7 @@ cp target/x86_64-pc-windows-gnu/release/msimg32.dll tool/assets/
 # 3. 编译一键工具
 cargo build --release -p ncm-smtc-tool
 # 4. 写入图标与版本信息（本机没有 windres/rc.exe，由脚本直接写 PE 资源节）
-python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.10
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.11
 # 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
 ```
 
@@ -100,7 +100,7 @@ python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-
 - **旧版本客户端用不了**。没有自带 SMTC 功能的老版本装上也不会有任何效果，请不要安装。
 - **不是给其它 SMTC 插件打补丁**。本项目只改写网易云自己发出的封面请求，不修改、不兼容、也不修复任何第三方 SMTC 插件。
 
-已验证版本：网易云音乐 PC 端 **3.1.43.205627** 与 **3.1.44.205670**。补丁不写死 IAT 槽偏移——启动时解析 `cloudmusic.dll` 的导入表，按 `libcurl!curl_easy_setopt` 的名字定位槽位，客户端小版本更新不会失效；只有当某个版本彻底不再静态导入 `curl_easy_setopt`（例如换了网络栈）时才没有作用点，日志会明确写「未找到 curl_easy_setopt」，不会再出现「显示已注入、封面却没变」的含糊状态。
+已验证版本：网易云音乐 PC 端 **3.1.43.205627**、**3.1.44.205670** 与 **3.1.45.205680**。补丁不写死 IAT 槽偏移——启动时解析 `cloudmusic.dll` 的导入表，按 `libcurl!curl_easy_setopt` 的名字定位槽位，客户端小版本更新不会失效；只有当某个版本彻底不再静态导入 `curl_easy_setopt`（例如换了网络栈）时才没有作用点，日志会明确写「未找到 curl_easy_setopt」，不会再出现「显示已注入、封面却没变」的含糊状态。
 
 ## 常见问题
 
@@ -115,6 +115,12 @@ python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-
 **注入后封面还是低清、或者歌曲信息不对？**
 
 先看系统 SMTC 里显示的歌曲信息，以它为准，系统这边的信息一般不会出错。如果 SMTC 信息是对的，但壁纸软件里封面还是低清、或者歌对不上，这可能是壁纸软件缓存了旧图，请自行重启一下壁纸软件。
+
+**注入后有些歌还是糊，切到新歌才清晰？**
+
+这是网易云客户端的封面缓存：注入前听过的歌，本地已经缓存了当时的小图（108 / 135 / 162 px），之后播放时客户端直接用缓存、不再发请求，补丁也就没有机会把它换成大图；注入后新切的、本地没有缓存过的歌才会重新下载高清封面。
+
+处理办法：清理一次网易云缓存（设置里的清理缓存；或退出网易云后删除 `%LOCALAPPDATA%\NetEase\CloudMusic\Statics\` 下的文件再启动），老歌重新播放时就会重新下载成高清封面。不需要重装补丁。
 
 **注入会影响网易云界面里的封面吗？**
 

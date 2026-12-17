@@ -987,15 +987,16 @@ fn wide_to_string(buf: &[u16]) -> String {
 const PREVIEW_CLASS: &str = "NcmSmtcPreviewWnd";
 /// 预览窗口外框基准尺寸（96 DPI）
 const PREVIEW_W: i32 = 470;
-const PREVIEW_H: i32 = 620;
+const PREVIEW_H: i32 = 630;
 /// 预览图绘制区域（96 DPI）：x, y, w, h
-const IMG_AREA: (i32, i32, i32, i32) = (20, 142, 430, 356);
+const IMG_AREA: (i32, i32, i32, i32) = (20, 142, 430, 326);
 
 const IDC_PV_INFO: i32 = 1021;
 const IDC_PV_VERDICT: i32 = 1022;
 const IDC_PV_REFRESH: i32 = 1023;
 const IDC_PV_SAVE: i32 = 1024;
 const IDC_PV_CLOSE: i32 = 1025;
+const IDC_PV_TIP: i32 = 1026;
 
 /// 后台线程把读取结果 PostMessage 回界面线程（lparam = Box<Result<SmtcSnapshot, String>>）
 const WM_FETCH_DONE: u32 = WM_APP + 0x51;
@@ -1030,9 +1031,10 @@ struct PreviewState {
 const PV_LAYOUT: &[(i32, (i32, i32, i32, i32))] = &[
     (IDC_PV_INFO, (20, 14, 430, 92)),
     (IDC_PV_VERDICT, (20, 110, 430, 26)),
-    (IDC_PV_REFRESH, (20, 520, 110, 32)),
-    (IDC_PV_SAVE, (142, 520, 130, 32)),
-    (IDC_PV_CLOSE, (350, 520, 100, 32)),
+    (IDC_PV_TIP, (20, 474, 430, 44)),
+    (IDC_PV_REFRESH, (20, 528, 110, 32)),
+    (IDC_PV_SAVE, (142, 528, 130, 32)),
+    (IDC_PV_CLOSE, (350, 528, 100, 32)),
 ];
 
 /// 主窗口点「查看 SMTC 封面」：已有预览窗就刷新并置前，没有就新建一个。
@@ -1119,9 +1121,10 @@ unsafe fn preview_state_of(hwnd: HWND) -> &'static mut PreviewState {
 
 unsafe fn create_preview_controls(hwnd: HWND) {
     let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-    let defs: [(&str, &str, i32); 5] = [
+    let defs: [(&str, &str, i32); 6] = [
         ("STATIC", "", IDC_PV_INFO),
         ("STATIC", "", IDC_PV_VERDICT),
+        ("STATIC", "", IDC_PV_TIP),
         ("BUTTON", "刷新", IDC_PV_REFRESH),
         ("BUTTON", "保存图片", IDC_PV_SAVE),
         ("BUTTON", "关闭", IDC_PV_CLOSE),
@@ -1199,6 +1202,9 @@ unsafe extern "system" fn preview_wnd_proc(
             if GetDlgCtrlID(ctl) == IDC_PV_VERDICT && state.verdict_color != 0 {
                 let _ = SetTextColor(hdc, COLORREF(state.verdict_color));
             }
+            if GetDlgCtrlID(ctl) == IDC_PV_TIP {
+                let _ = SetTextColor(hdc, COLORREF(COLOR_UNKNOWN));
+            }
             LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
         }
         WM_DESTROY => {
@@ -1223,6 +1229,9 @@ unsafe fn spawn_smtc_fetch(target: HWND) {
     if let Ok(h) = GetDlgItem(target, IDC_PV_VERDICT) {
         let _ = SetWindowTextW(h, &HSTRING::from(""));
     }
+    if let Ok(h) = GetDlgItem(target, IDC_PV_TIP) {
+        let _ = SetWindowTextW(h, &HSTRING::from(""));
+    }
     let state = preview_state_of(target);
     state.verdict_color = 0;
     state.snapshot = None;
@@ -1245,44 +1254,54 @@ unsafe fn spawn_smtc_fetch(target: HWND) {
 unsafe fn apply_smtc_outcome(hwnd: HWND, outcome: Result<SmtcSnapshot, String>) {
     let state = preview_state_of(hwnd);
     state.picture = None;
-    match outcome {
+    let (info_text, verdict, verdict_color, tip) = match outcome {
         Ok(snap) => {
-            state.picture = load_picture(&snap.bytes);
+            let picture = load_picture(&snap.bytes);
             let info = snapshot_info_text(&snap);
             let edge = snap.dims.map(|(w, h)| w.max(h)).unwrap_or(0);
-            let (mut verdict, color) = match snap.sharp {
+            let (mut v, color, tip) = match snap.sharp {
                 Some(true) => (
                     format!("判定：清晰 —— 长边 {edge} px，系统拿到的是高清大图"),
                     COLOR_SHARP,
+                    "系统里已经是这张大图。若壁纸仍显示模糊，重新装载一次壁纸即可（切下一首再切回来也可以）。",
                 ),
                 Some(false) => (
-                    format!("判定：模糊 —— 长边仅 {edge} px，仍是系统小图（补丁未生效？）"),
+                    format!("判定：模糊 —— 长边仅 {edge} px，仍是系统小图"),
                     COLOR_BLURRY,
+                    "若这首歌在注入前播放过，客户端可能缓存了当时的小图：清理一次网易云缓存后重新播放即可；否则请重新注入并重启网易云。",
                 ),
-                None => ("判定：未知（无法识别图片尺寸）".to_string(), COLOR_UNKNOWN),
+                None => (
+                    "判定：未知（无法识别图片尺寸）".to_string(),
+                    COLOR_UNKNOWN,
+                    "无法识别图片格式，可点「保存图片」查看。",
+                ),
             };
-            if state.picture.is_none() {
-                verdict.push_str("（此格式不支持内嵌预览，可点「保存图片」查看）");
+            if picture.is_none() {
+                v.push_str("（不支持内嵌预览，可点「保存图片」查看）");
             }
-            state.verdict_color = color;
-            if let Ok(h) = GetDlgItem(hwnd, IDC_PV_INFO) {
-                let _ = SetWindowTextW(h, &HSTRING::from(info));
-            }
-            if let Ok(h) = GetDlgItem(hwnd, IDC_PV_VERDICT) {
-                let _ = SetWindowTextW(h, &HSTRING::from(verdict));
-            }
+            state.picture = picture;
             state.snapshot = Some(snap);
+            (info, v, color, tip.to_string())
         }
         Err(msg) => {
             state.snapshot = None;
-            state.verdict_color = 0;
-            if let Ok(h) = GetDlgItem(hwnd, IDC_PV_INFO) {
-                let _ = SetWindowTextW(h, &HSTRING::from(msg));
-            }
-            if let Ok(h) = GetDlgItem(hwnd, IDC_PV_VERDICT) {
-                let _ = SetWindowTextW(h, &HSTRING::from(""));
-            }
+            (
+                msg,
+                String::new(),
+                0u32,
+                "先在网易云里播放歌曲，再点「刷新」。".to_string(),
+            )
         }
+    };
+    state.verdict_color = verdict_color;
+    if let Ok(h) = GetDlgItem(hwnd, IDC_PV_INFO) {
+        let _ = SetWindowTextW(h, &HSTRING::from(info_text));
+    }
+    if let Ok(h) = GetDlgItem(hwnd, IDC_PV_VERDICT) {
+        let _ = SetWindowTextW(h, &HSTRING::from(verdict));
+    }
+    if let Ok(h) = GetDlgItem(hwnd, IDC_PV_TIP) {
+        let _ = SetWindowTextW(h, &HSTRING::from(tip));
     }
     let _ = InvalidateRect(hwnd, None, BOOL(1));
 }

@@ -394,7 +394,7 @@ exe 与 DLL 都写入了 `RT_VERSION` 资源，右键属性里的「文件版本
 | 目标 | 偏移 / RVA | 说明 |
 |---|---|---|
 | `WinRTUtilsSMTCCreate` 字符串 | 文件偏移 `0x1db1568` | cloudmusic.dll 动态加载 winrt_utils |
-| `curl_easy_setopt` IAT 槽 | 3.1.43：`0x19f29d8` / 3.1.44：`0x19e69d8`（运行时解析） | hook 写入点 |
+| `curl_easy_setopt` IAT 槽 | 3.1.43：`0x19f29d8` / 3.1.44、3.1.45：`0x19e69d8`（运行时解析） | hook 写入点 |
 | `CURLOPT_URL` | `10002` (0x2712) | 拦截的选项值 |
 | `SMTCWrapper` 设置封面方法区 | RVA `0x1b9820`（约） | 含 `SMTC thumbnail=` 日志引用 |
 | SMTC 缩略图 URL 特征 | `?thumbnail=162y162&type=jpg`（3.1.44 实测下发 `108y108`） | 尺寸改写目标 |
