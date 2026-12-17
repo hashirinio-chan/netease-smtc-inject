@@ -2,23 +2,33 @@
 //!
 //! 轻量安装器：启动自动定位网易云 → 显示状态 → 一键注入/卸载/重启。
 //! 内嵌编译好的 msimg32.dll（DLL 劫持 + curl hook 高清封面），单 exe 即可使用。
+//! 「查看 SMTC 封面」读取系统当前媒体会话的缩略图（尺寸/字节/预览），
+//! 不依赖壁纸软件就能判断补丁是否已把封面换成清晰大图。
 #![windows_subsystem = "windows"]
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, GetStockObject, SetBkMode, COLOR_WINDOW, DEFAULT_CHARSET,
-    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC,
-    HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT, WHITE_BRUSH,
+use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
+use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+use windows::Storage::Streams::DataReader;
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetMonitorInfoW, GetStockObject,
+    InvalidateRect, MonitorFromWindow, SetBkMode, SetTextColor, COLOR_WINDOW, DEFAULT_CHARSET,
+    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC,
+    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_TT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    WHITE_BRUSH,
+};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{OleLoadPicture, IPicture};
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, REG_VALUE_TYPE, RRF_RT_REG_SZ,
 };
@@ -26,27 +36,27 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST,
+    GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetDlgItem, GetMessageW, GetWindowLongPtrW,
-    GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetDlgCtrlID,
+    GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsWindow,
+    LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, BS_PUSHBUTTON, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBS_DROPDOWNLIST, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA,
     HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, IDOK,
     MESSAGEBOX_STYLE, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    WM_COMMAND,
-    WM_CREATE,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_SETFONT, WNDCLASSW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_VISIBLE,
+    WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_PAINT,
+    WM_SETFONT, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 
 const MSIMG32_DLL: &[u8] = include_bytes!("../assets/msimg32.dll");
@@ -85,10 +95,11 @@ const IDC_RESTART: i32 = 1008;
 const IDC_SIZE_LABEL: i32 = 1009;
 const IDC_SIZE_COMBO: i32 = 1010;
 const IDC_REPO: i32 = 1011;
+const IDC_SMTC: i32 = 1012;
 
 /// 程序版本。窗口标题、exe 文件属性、安装目录里的补丁构建标记三者保持一致，
 /// 方便确认用户手上跑的是哪一版。
-const APP_VERSION: &str = "1.0.10";
+const APP_VERSION: &str = "1.0.11";
 
 /// 窗口类名。兼作单实例检测的依据（按类名找已有窗口）。
 const WINDOW_CLASS: &str = "NcmSmtcToolWnd";
@@ -116,7 +127,8 @@ const CONTROLS: &[CtrlDef] = &[
     CtrlDef { id: IDC_RESTART, class: "BUTTON", text: "重启网易云", style: BS_PUSHBUTTON as u32, rect: (340, 140, 140, 40) },
     CtrlDef { id: IDC_SIZE_LABEL, class: "STATIC", text: "封面分辨率：", style: 0, rect: (20, 190, 120, 22) },
     CtrlDef { id: IDC_SIZE_COMBO, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST as u32, rect: (140, 188, 200, 200) },
-    CtrlDef { id: IDC_REPO, class: "BUTTON", text: "项目主页", style: BS_PUSHBUTTON as u32, rect: (380, 292, 100, 26) },
+    CtrlDef { id: IDC_SMTC, class: "BUTTON", text: "查看 SMTC 封面", style: BS_PUSHBUTTON as u32, rect: (372, 226, 108, 32) },
+    CtrlDef { id: IDC_REPO, class: "BUTTON", text: "项目主页", style: BS_PUSHBUTTON as u32, rect: (372, 290, 108, 26) },
     CtrlDef {
         id: IDC_HINT,
         class: "STATIC",
@@ -149,7 +161,9 @@ struct AppState {
 
 fn main() {
     // 先声明 DPI 感知，否则系统会把整个窗口按 150% 位图拉伸，文字发虚。
+    // COM 用单线程套间：界面线程要调 OleLoadPicture 解码预览图。
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         set_scale(GetDpiForSystem() as f32 / 96.0);
     }
@@ -278,6 +292,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 IDC_RESTART => do_restart(hwnd),
                 IDC_REPO => open_repo(),
+                IDC_SMTC => open_smtc_preview(hwnd),
                 IDC_SIZE_COMBO if u32::from(code) == CBN_SELCHANGE => write_config(hwnd),
                 _ => {}
             }
@@ -959,4 +974,633 @@ fn locate_from_process() -> Option<String> {
 fn wide_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
+}
+
+// ============================== 当前 SMTC 封面预览 ==============================
+//
+// 「注入生效没有」最直接的证据不是壁纸，而是系统 SMTC 里此刻那张缩略图：
+// 长边 ≤ 256 px 说明系统拿到的还是网易云原生小图（补丁没生效 / 没重启客户端），
+// 大图说明改写链路已经打通。这个窗口只读系统 SMTC（注不注入都能用），
+// 给出原图预览、像素尺寸、字节数，以及「清晰 / 模糊」的判定。
+
+/// 预览窗口类名
+const PREVIEW_CLASS: &str = "NcmSmtcPreviewWnd";
+/// 预览窗口外框基准尺寸（96 DPI）
+const PREVIEW_W: i32 = 470;
+const PREVIEW_H: i32 = 620;
+/// 预览图绘制区域（96 DPI）：x, y, w, h
+const IMG_AREA: (i32, i32, i32, i32) = (20, 142, 430, 356);
+
+const IDC_PV_INFO: i32 = 1021;
+const IDC_PV_VERDICT: i32 = 1022;
+const IDC_PV_REFRESH: i32 = 1023;
+const IDC_PV_SAVE: i32 = 1024;
+const IDC_PV_CLOSE: i32 = 1025;
+
+/// 后台线程把读取结果 PostMessage 回界面线程（lparam = Box<Result<SmtcSnapshot, String>>）
+const WM_FETCH_DONE: u32 = WM_APP + 0x51;
+
+/// 判定用的边长阈值：和补丁改写规则一致（thumbnail 长边 ≤ 256 才被当作 SMTC 小图改写）
+const SHARP_EDGE: u32 = 256;
+
+/// 判定文字颜色（COLORREF：0x00BBGGRR）
+const COLOR_SHARP: u32 = 0x0000_8000; // 绿
+const COLOR_BLURRY: u32 = 0x0000_3CC8; // 橙红
+const COLOR_UNKNOWN: u32 = 0x0060_6060; // 灰
+
+static PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// 从系统 SMTC 读到的当前封面快照
+struct SmtcSnapshot {
+    title: String,
+    artist: String,
+    source: String,
+    bytes: Vec<u8>,
+    dims: Option<(u32, u32)>,
+    format: &'static str,
+    sharp: Option<bool>,
+}
+
+struct PreviewState {
+    snapshot: Option<SmtcSnapshot>,
+    picture: Option<IPicture>,
+    verdict_color: u32,
+}
+
+const PV_LAYOUT: &[(i32, (i32, i32, i32, i32))] = &[
+    (IDC_PV_INFO, (20, 14, 430, 92)),
+    (IDC_PV_VERDICT, (20, 110, 430, 26)),
+    (IDC_PV_REFRESH, (20, 520, 110, 32)),
+    (IDC_PV_SAVE, (142, 520, 130, 32)),
+    (IDC_PV_CLOSE, (350, 520, 100, 32)),
+];
+
+/// 主窗口点「查看 SMTC 封面」：已有预览窗就刷新并置前，没有就新建一个。
+unsafe fn open_smtc_preview(owner: HWND) {
+    let prev = PREVIEW_HWND.load(Ordering::SeqCst);
+    if prev != 0 && IsWindow(HWND(prev as *mut c_void)).as_bool() {
+        let h = HWND(prev as *mut c_void);
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = SetForegroundWindow(h);
+        spawn_smtc_fetch(h);
+        return;
+    }
+
+    let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+    let class_name = HSTRING::from(PREVIEW_CLASS);
+    let icon = LoadIconW(instance, PCWSTR(ICON_RESOURCE_ID as *const u16)).unwrap_or_default();
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(preview_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: instance,
+        hIcon: icon,
+        hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+        hbrBackground: HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut c_void),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+    };
+    RegisterClassW(&wc);
+
+    let mut r = RECT::default();
+    let _ = GetWindowRect(owner, &mut r);
+    let w = px(PREVIEW_W);
+    let h = px(PREVIEW_H);
+    // 居中于主窗口，再夹到所在显示器的工作区里——否则主窗口靠上时预览窗会顶出屏幕
+    let mut wa = RECT::default();
+    let mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+        wa = mi.rcWork;
+    }
+    let mut x = r.left + ((r.right - r.left) - w) / 2;
+    let mut y = r.top + ((r.bottom - r.top) - h) / 2;
+    if wa.right > wa.left && wa.bottom > wa.top {
+        x = x.min(wa.right - w).max(wa.left);
+        y = y.min(wa.bottom - h).max(wa.top);
+    }
+
+    let state = Box::new(PreviewState {
+        snapshot: None,
+        picture: None,
+        verdict_color: 0,
+    });
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        &class_name,
+        &HSTRING::from("当前 SMTC 封面"),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        x,
+        y,
+        w,
+        h,
+        owner,
+        HMENU::default(),
+        instance,
+        Some(Box::into_raw(state) as *const c_void),
+    )
+    .unwrap_or_default();
+    if hwnd.0.is_null() {
+        return;
+    }
+    PREVIEW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    spawn_smtc_fetch(hwnd);
+}
+
+unsafe fn preview_state_of(hwnd: HWND) -> &'static mut PreviewState {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewState;
+    &mut *ptr
+}
+
+unsafe fn create_preview_controls(hwnd: HWND) {
+    let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+    let defs: [(&str, &str, i32); 5] = [
+        ("STATIC", "", IDC_PV_INFO),
+        ("STATIC", "", IDC_PV_VERDICT),
+        ("BUTTON", "刷新", IDC_PV_REFRESH),
+        ("BUTTON", "保存图片", IDC_PV_SAVE),
+        ("BUTTON", "关闭", IDC_PV_CLOSE),
+    ];
+    for (class, text, id) in defs {
+        make_ctrl(hwnd, instance, class, text, WINDOW_STYLE(0), 0, 0, 10, 10, id);
+    }
+}
+
+unsafe fn preview_layout(hwnd: HWND) {
+    for (id, (x, y, w, h)) in PV_LAYOUT {
+        if let Ok(hctl) = GetDlgItem(hwnd, *id) {
+            let _ = MoveWindow(hctl, px(*x), px(*y), px(*w), px(*h), true);
+        }
+    }
+}
+
+unsafe fn apply_preview_font(hwnd: HWND) {
+    let font = UI_FONT.load(Ordering::SeqCst);
+    if font == 0 {
+        return;
+    }
+    for (id, _) in PV_LAYOUT {
+        if let Ok(h) = GetDlgItem(hwnd, *id) {
+            let _ = SendMessageW(h, WM_SETFONT, WPARAM(font as usize), LPARAM(1));
+        }
+    }
+}
+
+unsafe extern "system" fn preview_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            let state_ptr = (*cs).lpCreateParams as *mut PreviewState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            create_preview_controls(hwnd);
+            apply_preview_font(hwnd);
+            preview_layout(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as i32;
+            match id {
+                IDC_PV_REFRESH => spawn_smtc_fetch(hwnd),
+                IDC_PV_SAVE => preview_save(hwnd),
+                IDC_PV_CLOSE => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_FETCH_DONE => {
+            let outcome = *Box::from_raw(lparam.0 as *mut Result<SmtcSnapshot, String>);
+            apply_smtc_outcome(hwnd, outcome);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint_preview(hwnd, hdc);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let ctl = HWND(lparam.0 as *mut c_void);
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let state = preview_state_of(hwnd);
+            if GetDlgCtrlID(ctl) == IDC_PV_VERDICT && state.verdict_color != 0 {
+                let _ = SetTextColor(hdc, COLORREF(state.verdict_color));
+            }
+            LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+        }
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewState;
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+            }
+            if PREVIEW_HWND.load(Ordering::SeqCst) == hwnd.0 as isize {
+                PREVIEW_HWND.store(0, Ordering::SeqCst);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// 起一个后台线程读 SMTC（WinRT 调用可能几百毫秒，别卡住界面），结果 PostMessage 回来。
+unsafe fn spawn_smtc_fetch(target: HWND) {
+    if let Ok(h) = GetDlgItem(target, IDC_PV_INFO) {
+        let _ = SetWindowTextW(h, &HSTRING::from("正在读取当前 SMTC 封面…"));
+    }
+    if let Ok(h) = GetDlgItem(target, IDC_PV_VERDICT) {
+        let _ = SetWindowTextW(h, &HSTRING::from(""));
+    }
+    let state = preview_state_of(target);
+    state.verdict_color = 0;
+    state.snapshot = None;
+    state.picture = None;
+    let _ = InvalidateRect(target, None, BOOL(1));
+
+    let hwnd_val = target.0 as isize;
+    std::thread::spawn(move || {
+        let result = fetch_current_smtc();
+        let ptr = Box::into_raw(Box::new(result));
+        let _ = PostMessageW(
+            HWND(hwnd_val as *mut c_void),
+            WM_FETCH_DONE,
+            WPARAM(0),
+            LPARAM(ptr as isize),
+        );
+    });
+}
+
+unsafe fn apply_smtc_outcome(hwnd: HWND, outcome: Result<SmtcSnapshot, String>) {
+    let state = preview_state_of(hwnd);
+    state.picture = None;
+    match outcome {
+        Ok(snap) => {
+            state.picture = load_picture(&snap.bytes);
+            let info = snapshot_info_text(&snap);
+            let edge = snap.dims.map(|(w, h)| w.max(h)).unwrap_or(0);
+            let (mut verdict, color) = match snap.sharp {
+                Some(true) => (
+                    format!("判定：清晰 —— 长边 {edge} px，系统拿到的是高清大图"),
+                    COLOR_SHARP,
+                ),
+                Some(false) => (
+                    format!("判定：模糊 —— 长边仅 {edge} px，仍是系统小图（补丁未生效？）"),
+                    COLOR_BLURRY,
+                ),
+                None => ("判定：未知（无法识别图片尺寸）".to_string(), COLOR_UNKNOWN),
+            };
+            if state.picture.is_none() {
+                verdict.push_str("（此格式不支持内嵌预览，可点「保存图片」查看）");
+            }
+            state.verdict_color = color;
+            if let Ok(h) = GetDlgItem(hwnd, IDC_PV_INFO) {
+                let _ = SetWindowTextW(h, &HSTRING::from(info));
+            }
+            if let Ok(h) = GetDlgItem(hwnd, IDC_PV_VERDICT) {
+                let _ = SetWindowTextW(h, &HSTRING::from(verdict));
+            }
+            state.snapshot = Some(snap);
+        }
+        Err(msg) => {
+            state.snapshot = None;
+            state.verdict_color = 0;
+            if let Ok(h) = GetDlgItem(hwnd, IDC_PV_INFO) {
+                let _ = SetWindowTextW(h, &HSTRING::from(msg));
+            }
+            if let Ok(h) = GetDlgItem(hwnd, IDC_PV_VERDICT) {
+                let _ = SetWindowTextW(h, &HSTRING::from(""));
+            }
+        }
+    }
+    let _ = InvalidateRect(hwnd, None, BOOL(1));
+}
+
+/// WM_PAINT：把缩略图等比缩放到预览区中央。小图允许放大——发虚正是要让人看到的。
+unsafe fn paint_preview(hwnd: HWND, hdc: HDC) {
+    let state = preview_state_of(hwnd);
+    let Some(pic) = &state.picture else { return };
+    let (ax, ay, aw, ah) = IMG_AREA;
+    let (ax, ay, aw, ah) = (px(ax), px(ay), px(aw), px(ah));
+    let (pw, ph) = (
+        pic.Width().unwrap_or(0).max(1),
+        pic.Height().unwrap_or(0).max(1),
+    );
+    let (iw, ih) = match state.snapshot.as_ref().and_then(|s| s.dims) {
+        Some((w, h)) if w > 0 && h > 0 => (w as f64, h as f64),
+        _ => (pw as f64, ph as f64),
+    };
+    let k = (aw as f64 / iw).min(ah as f64 / ih);
+    let dw = ((iw * k).round() as i32).max(1);
+    let dh = ((ih * k).round() as i32).max(1);
+    let dx = ax + (aw - dw) / 2;
+    let dy = ay + (ah - dh) / 2;
+    // 注意源矩形要按 HIMETRIC 坐标给：y 从底部起算、高度取负，否则画出来是上下颠倒的。
+    let _ = pic.Render(hdc, dx, dy, dw, dh, 0, ph, pw, -ph, std::ptr::null());
+}
+
+/// 后台线程里读 SMTC：优先找 cloudmusic 的会话，没有就退回系统当前会话。
+fn fetch_current_smtc() -> Result<SmtcSnapshot, String> {
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .and_then(|op| op.get())
+            .map_err(|e| format!("读取系统 SMTC 失败：{e}"))?;
+        let sessions = mgr
+            .GetSessions()
+            .map_err(|e| format!("枚举 SMTC 会话失败：{e}"))?;
+
+        let mut picked: Option<(
+            String,
+            windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+        )> = None;
+        for s in &sessions {
+            let aumid = s
+                .SourceAppUserModelId()
+                .map(|h| h.to_string())
+                .unwrap_or_default();
+            if aumid.to_ascii_lowercase().contains("cloudmusic") {
+                picked = Some((aumid, s.clone()));
+                break;
+            }
+        }
+        let (aumid, session) = match picked {
+            Some(v) => v,
+            None => match mgr.GetCurrentSession() {
+                Ok(s) => {
+                    let a = s
+                        .SourceAppUserModelId()
+                        .map(|h| h.to_string())
+                        .unwrap_or_default();
+                    (a, s)
+                }
+                Err(_) => {
+                    return Err(
+                        "当前没有正在播放的媒体。\n先在网易云里播放一首歌，再点「刷新」。".to_string(),
+                    )
+                }
+            },
+        };
+
+        let props = session
+            .TryGetMediaPropertiesAsync()
+            .and_then(|op| op.get())
+            .map_err(|e| format!("读取媒体信息失败：{e}"))?;
+        let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
+        let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
+        let thumb = props
+            .Thumbnail()
+            .map_err(|_| "这条 SMTC 会话没有封面（可能还在加载）。".to_string())?;
+        let stream = thumb
+            .OpenReadAsync()
+            .and_then(|op| op.get())
+            .map_err(|e| format!("打开封面失败：{e}"))?;
+        let size = stream.Size().unwrap_or(0) as u32;
+        if size == 0 {
+            return Err(
+                "系统里的 SMTC 封面还是空的。\n切歌后稍等一两秒，再点「刷新」。".to_string(),
+            );
+        }
+        let input = stream
+            .GetInputStreamAt(0)
+            .map_err(|e| format!("读取封面失败：{e}"))?;
+        let reader =
+            DataReader::CreateDataReader(&input).map_err(|e| format!("读取封面失败：{e}"))?;
+        reader
+            .LoadAsync(size)
+            .and_then(|op| op.get())
+            .map_err(|e| format!("读取封面失败：{e}"))?;
+        let mut bytes = vec![0u8; size as usize];
+        reader
+            .ReadBytes(&mut bytes)
+            .map_err(|e| format!("读取封面失败：{e}"))?;
+
+        let dims = image_dims(&bytes);
+        let format = image_format(&bytes);
+        let sharp = dims.map(|(w, h)| w.max(h) > SHARP_EDGE);
+        let is_cloudmusic = aumid.to_ascii_lowercase().contains("cloudmusic");
+        let source = if is_cloudmusic {
+            "cloudmusic.exe".to_string()
+        } else if aumid.is_empty() {
+            "（未知来源）".to_string()
+        } else {
+            aumid
+        };
+        Ok(SmtcSnapshot {
+            title,
+            artist,
+            source,
+            bytes,
+            dims,
+            format,
+            sharp,
+        })
+    }
+}
+
+/// JPEG / PNG / GIF 文件头解析像素尺寸（读不出来返回 None）。
+fn image_dims(b: &[u8]) -> Option<(u32, u32)> {
+    // PNG：IHDR 固定位置
+    if b.len() >= 24 && &b[..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+        let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // GIF
+    if b.len() >= 10 && (&b[..6] == b"GIF87a" || &b[..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([b[6], b[7]]) as u32;
+        let h = u16::from_le_bytes([b[8], b[9]]) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // BMP（高度可能是负数，表示自上而下）
+    if b.len() >= 26 && &b[..2] == b"BM" {
+        let w = i32::from_le_bytes([b[18], b[19], b[20], b[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([b[22], b[23], b[24], b[25]]).unsigned_abs();
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // JPEG：顺着 marker 找 SOFn（0xC0..0xCF 里去掉 C4/C8/CC）
+    if b.len() >= 4 && b[0] == 0xFF && b[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 3 < b.len() {
+            if b[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < b.len() && b[j] == 0xFF {
+                j += 1;
+            }
+            if j >= b.len() {
+                break;
+            }
+            let marker = b[j];
+            if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                i = j + 1;
+                continue;
+            }
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if j + 3 >= b.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([b[j + 1], b[j + 2]]) as usize;
+            if seg_len < 2 {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof {
+                // marker(1) + len(2) + precision(1) + height(2) + width(2)
+                if j + 8 <= b.len() {
+                    let h = u16::from_be_bytes([b[j + 4], b[j + 5]]) as u32;
+                    let w = u16::from_be_bytes([b[j + 6], b[j + 7]]) as u32;
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                }
+                break;
+            }
+            i = j + 1 + seg_len;
+        }
+    }
+    None
+}
+
+fn image_format(b: &[u8]) -> &'static str {
+    if b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF {
+        "jpg"
+    } else if b.len() >= 8 && &b[..8] == b"\x89PNG\r\n\x1a\n" {
+        "png"
+    } else if b.len() >= 6 && (&b[..6] == b"GIF87a" || &b[..6] == b"GIF89a") {
+        "gif"
+    } else if b.len() >= 2 && &b[..2] == b"BM" {
+        "bmp"
+    } else {
+        "img"
+    }
+}
+
+unsafe fn load_picture(bytes: &[u8]) -> Option<IPicture> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let stream = SHCreateMemStream(Some(bytes))?;
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    OleLoadPicture(&stream, bytes.len() as i32, true, &IPicture::IID, &mut raw).ok()?;
+    if raw.is_null() {
+        None
+    } else {
+        Some(IPicture::from_raw(raw))
+    }
+}
+
+fn snapshot_info_text(s: &SmtcSnapshot) -> String {
+    let title = if s.title.trim().is_empty() {
+        "（无标题）"
+    } else {
+        s.title.trim()
+    };
+    let artist = if s.artist.trim().is_empty() {
+        "（未知）"
+    } else {
+        s.artist.trim()
+    };
+    let dim_line = match s.dims {
+        Some((w, h)) => format!(
+            "缩略图：{w} × {h}，{} 字节（约 {} KB）",
+            s.bytes.len(),
+            s.bytes.len().div_ceil(1024)
+        ),
+        None => format!("缩略图：{} 字节（无法识别尺寸）", s.bytes.len()),
+    };
+    format!(
+        "曲目：{}\n歌手：{}\n来源：{}\n{}",
+        shorten(title, 58),
+        shorten(artist, 58),
+        shorten(&s.source, 58),
+        dim_line
+    )
+}
+
+/// 按显示宽度截断（中文/全角算 2，ASCII 算 1），避免长歌名把静态文本撑出窗口。
+fn shorten(s: &str, max_units: usize) -> String {
+    let mut units = 0usize;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let ch = if ch == '\n' || ch == '\r' { ' ' } else { ch };
+        let w = if (ch as u32) < 0x80 { 1 } else { 2 };
+        if units + w > max_units {
+            out.push('…');
+            break;
+        }
+        units += w;
+        out.push(ch);
+    }
+    out
+}
+
+unsafe fn preview_save(hwnd: HWND) {
+    let state = preview_state_of(hwnd);
+    let Some(snap) = state.snapshot.as_ref() else {
+        return;
+    };
+    let ext = if snap.format == "img" { "jpg" } else { snap.format };
+    let (dw, dh) = snap.dims.unwrap_or((0, 0));
+    let default_name = format!("smtc-cover-{dw}x{dh}.{ext}");
+    let mut buf = [0u16; 512];
+    for (i, u) in default_name.encode_utf16().take(500).enumerate() {
+        buf[i] = u;
+    }
+    let filter: Vec<u16> = format!("封面图片 (*.{ext})\0*.{ext}\0所有文件\0*.*\0\0")
+        .encode_utf16()
+        .collect();
+    let def_ext: Vec<u16> = ext.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    if !GetSaveFileNameW(&mut ofn).as_bool() {
+        return;
+    }
+    let path = String::from_utf16_lossy(&buf)
+        .trim_end_matches('\0')
+        .to_string();
+    if path.is_empty() {
+        return;
+    }
+    match std::fs::write(&path, &snap.bytes) {
+        Ok(_) => msgbox(
+            hwnd,
+            &format!("图片已保存到：\n{path}"),
+            "保存成功",
+            MB_ICONINFORMATION,
+        ),
+        Err(e) => msgbox(hwnd, &format!("保存失败：{e}"), "错误", MB_ICONERROR),
+    }
 }

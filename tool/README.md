@@ -13,7 +13,8 @@
 3. 在「封面分辨率」下拉里选一个档位（默认 **1080**；2000 / 原图更清晰，快速连切时更易触发壁纸的旧图）；
 4. 点 **「一键注入」** → 写入补丁并自动重启网易云 → 系统封面变为所选分辨率的高清大图；
 5. 想恢复就点 **「一键卸载」**（自动还原并重启），无残留；也可点 **「重启网易云」** 单独重启；
-6. 右下角 **「项目主页」** 打开仓库（源码、文档、新版发布）。
+6. 点右侧 **「查看 SMTC 封面」** 可以读取系统当前 SMTC 会话的缩略图：显示歌名/歌手/来源、像素尺寸、字节数和预览图，并给出「清晰 / 模糊」判定（长边 > 256 px 为大图）。不依赖壁纸软件，注不注入都能用——判定为模糊说明补丁没生效，判定为清晰而壁纸仍糊则是壁纸软件缓存问题；
+7. 右下角 **「项目主页」** 打开仓库（源码、文档、新版发布）。
 
 工具同一时间只允许开一个窗口：重复双击只会把已经打开的那个提到前面，不会岔出第二个。
 
@@ -24,7 +25,7 @@
 ```bash
 cargo build --release -p ncm-smtc-tool
 # 写入图标与版本信息（无 windres/rc.exe 时由脚本直接写 PE 资源节）
-python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe assets/icon.ico 1.0.9
+python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe assets/icon.ico 1.0.11
 # 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
 ```
 
@@ -39,6 +40,8 @@ python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-sm
 - **DLL 劫持**：网易云 `cloudmusic.dll` 静态导入 `MSIMG32.dll`，且它不在 KnownDLLs 白名单、安装目录无自带，故放入同名 DLL 即被优先加载（这是网易云插件常见的注入手法）；
 - **IAT Hook libcurl**：拦截 `curl_easy_setopt`，改写 SMTC 封面 URL 的 `thumbnail` 参数——去参取原图，或改成指定尺寸（如 1600×1600），让网易云自己按需下载高清大图推给系统；
 - **只动 SMTC 的小图**：命中条件是 `type=jpg`、缩略图边长 ≤ 256 且不带 `enlarge=1`。播放界面用的 512 / 720 中等图一律放行，避免把本该中等尺寸的封面换成原图后反而更糊。
+
+工具里的「查看 SMTC 封面」不参与注入：它通过 WinRT 的 `GlobalSystemMediaTransportControlsSessionManager` 读取系统当前会话的标题与缩略图字节，自己解析 JPEG/PNG 头拿像素尺寸，翻译成「清晰 / 模糊」，再用 OLE Picture 把缩略图画进预览窗。它看到的就是系统 SMTC 里真实存着的图。
 
 ## 版本校验
 
